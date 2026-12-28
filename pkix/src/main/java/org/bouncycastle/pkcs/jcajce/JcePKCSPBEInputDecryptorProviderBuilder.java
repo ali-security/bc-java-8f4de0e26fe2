@@ -114,7 +114,7 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
 
                         cipher = helper.createCipher(algorithm.getId());
 
-                        cipher.init(Cipher.DECRYPT_MODE, new PKCS12KeyWithParameters(password, wrongPKCS12Zero, pbeParams.getIV(), pbeParams.getIterations().intValue()));
+                        cipher.init(Cipher.DECRYPT_MODE, new PKCS12KeyWithParameters(password, wrongPKCS12Zero, pbeParams.getIV(), checkIterationCount(pbeParams.getIterations())));
 
                         encryptionAlg = algorithmIdentifier;
                     }
@@ -143,13 +143,16 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
                             PBKDF2Params func = PBKDF2Params.getInstance(alg.getKeyDerivationFunc().getParameters());
                             AlgorithmIdentifier encScheme = AlgorithmIdentifier.getInstance(alg.getEncryptionScheme());
 
+                            // Bound the unauthenticated iteration count before deriving the key.
+                            int iterationCount = checkIterationCount(func.getIterationCount());
+
                             if (func.isDefaultPrf())
                             {
-                                key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme)));
+                                key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), iterationCount, keySizeProvider.getKeySize(encScheme)));
                             }
                             else
                             {
-                                key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme), func.getPrf()));
+                                key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), iterationCount, keySizeProvider.getKeySize(encScheme), func.getPrf()));
                             }
                         }
 
@@ -190,7 +193,7 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
                         cipher = helper.createCipher(algorithm.getId());
 
                         cipher.init(Cipher.DECRYPT_MODE, new PBKDF1Key(password, PasswordConverter.ASCII),
-                                new PBEParameterSpec(pbeParams.getSalt(), pbeParams.getIterationCount().intValue()));
+                                new PBEParameterSpec(pbeParams.getSalt(), checkIterationCount(pbeParams.getIterationCount())));
                     }
                     else
                     {
@@ -236,13 +239,27 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
     }
 
     /**
-     * Upper bound, in bytes, on the scrypt working memory honoured when decrypting a
-     * PBES2-protected container. The scrypt parameters travel in the unauthenticated container,
-     * so an unbounded parallelization parameter is a memory-exhaustion vector.
+     * Upper bound on the PBKDF2 / PBKDF1 / PKCS#12-PBE iteration count honoured when decrypting a
+     * PBE-protected PKCS#8 / PKCS#12 container. The key-derivation parameters travel inside the
+     * (unauthenticated) encrypted container, so an unbounded count makes decrypting
+     * attacker-supplied material a CPU-exhaustion vector. Default 10,000,000, generous enough
+     * for deliberately strong settings.
+     */
+    private static final String PBE_MAX_ITERATION_COUNT = "org.bouncycastle.pbe.max_iteration_count";
+    private static final int DEFAULT_MAX_ITERATION_COUNT = 10000000;
+
+    /**
+     * Upper bound, in bytes, on the scrypt working memory (~128 * N * r, and ~128 * r * p)
+     * honoured when decrypting a PBES2-protected container. The scrypt parameters travel in the
+     * unauthenticated container, so an unbounded cost is a memory-exhaustion vector.
      * Default 1073741824 (1 GiB).
      */
     private static final String PBE_MAX_SCRYPT_MEMORY = "org.bouncycastle.pbe.max_scrypt_memory";
     private static final int DEFAULT_MAX_SCRYPT_MEMORY = 1 << 30;
+
+    // The KDF cost parameters of a PBES2-protected key arrive in an unauthenticated container, so
+    // they are bounded before the (memory/CPU intensive) derivation to cap a decryption-time DoS.
+    private static final int MAX_SCRYPT_BLOCK_SIZE = 1024;
 
     private static void checkScryptCost(ScryptParams params)
         throws IOException
@@ -259,16 +276,37 @@ public class JcePKCSPBEInputDecryptorProviderBuilder
         }
 
         long blockSize = r.longValue();
+        if (blockSize > MAX_SCRYPT_BLOCK_SIZE)
+        {
+            throw new IOException("scrypt block size (" + blockSize + ") greater than " + MAX_SCRYPT_BLOCK_SIZE);
+        }
 
         long maxMemory = getIntProperty(PBE_MAX_SCRYPT_MEMORY, DEFAULT_MAX_SCRYPT_MEMORY);
-        // scrypt allocates ~128*r*p bytes for its B array (RFC 7914). The parallelization parameter p
-        // was previously unbounded, so a crafted key with small N and p near the engine's overflow
-        // ceiling (~2e6) allocated hundreds of MB past this budget.
+        // scrypt allocates ~128*N*r bytes for its V array and ~128*r*p bytes for its B array (RFC 7914).
+        // The parallelization parameter p was previously unbounded, so a crafted key with small N and
+        // p near the engine's overflow ceiling (~2e6) allocated hundreds of MB past this budget.
         long maxCost = maxMemory / (128L * blockSize);
-        if (p.longValue() > maxCost)
+        if (n.longValue() > maxCost || p.longValue() > maxCost)
         {
             throw new IOException("scrypt cost parameters require more than " + maxMemory + " bytes");
         }
+    }
+
+    private static int checkIterationCount(BigInteger ic)
+        throws IOException
+    {
+        if (ic == null || ic.signum() < 0 || ic.bitLength() > 31)
+        {
+            throw new IOException("invalid iteration count");
+        }
+
+        long max = getIntProperty(PBE_MAX_ITERATION_COUNT, DEFAULT_MAX_ITERATION_COUNT);
+        if (ic.longValue() > max)
+        {
+            throw new IOException("iteration count (" + ic + ") greater than " + max);
+        }
+
+        return ic.intValue();
     }
 
     private static int getIntProperty(final String propertyName, int defaultValue)
