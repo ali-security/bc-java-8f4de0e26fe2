@@ -17,7 +17,9 @@ import org.bouncycastle.crypto.params.ParametersWithRandom;
 import org.bouncycastle.crypto.params.RSAKeyGenerationParameters;
 import org.bouncycastle.crypto.params.RSAKeyParameters;
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters;
+import org.bouncycastle.crypto.tls.TlsRsaKeyExchange;
 import org.bouncycastle.util.Arrays;
+import org.bouncycastle.util.BigIntegers;
 import org.bouncycastle.util.encoders.Hex;
 import org.bouncycastle.util.test.SimpleTest;
 
@@ -398,6 +400,257 @@ public class RSATest
         }
     }
 
+    private static byte[] rawEncrypt(RSAKeyParameters pubParameters, byte[] block)
+        throws Exception
+    {
+        AsymmetricBlockCipher eng = new RSAEngine();
+
+        eng.init(true, pubParameters);
+
+        return eng.processBlock(block, 0, block.length);
+    }
+
+    /*
+     * Build a PKCS#1 v1.5 encryption block (type 2) where the padding is padLen bytes followed by
+     * a zero separator and the message.
+     */
+    private static byte[] type2Block(int blockSize, int padLen, byte[] message)
+    {
+        byte[] block = new byte[blockSize];
+
+        block[0] = 0x02;
+        for (int i = 1; i <= padLen; i++)
+        {
+            block[i] = (byte)(0x40 + (i % 0x3F));
+        }
+        block[padLen + 1] = 0x00;
+        System.arraycopy(message, 0, block, padLen + 2, message.length);
+
+        isTrueStatic(padLen + 2 + message.length == blockSize);
+
+        return block;
+    }
+
+    private static void isTrueStatic(boolean value)
+    {
+        if (!value)
+        {
+            throw new IllegalStateException("bad test block");
+        }
+    }
+
+    /*
+     * CVE-2024-30171: the implicit rejection (fixed plaintext length) decoding in PKCS1Encoding must
+     * apply the full PKCS#1 v1.5 checks, including the minimum padding length, in constant time.
+     */
+    private void testPKCS1ImplicitRejection(RSAKeyParameters pubParameters, RSAKeyParameters privParameters)
+        throws Exception
+    {
+        int blockSize = (mod.bitLength() - 1) / 8;
+
+        // only 5 bytes of padding (the minimum is 8): must be rejected
+        byte[] message = new byte[blockSize - 7];
+        for (int i = 0; i < message.length; i++)
+        {
+            message[i] = (byte)(i + 1);
+        }
+        byte[] shortHeader = rawEncrypt(pubParameters, type2Block(blockSize, 5, message));
+
+        byte[] fallback = new byte[message.length];
+        Arrays.fill(fallback, (byte)0x5A);
+
+        PKCS1Encoding eng = new PKCS1Encoding(new RSAEngine(), fallback);
+        eng.init(false, privParameters);
+
+        byte[] result = eng.processBlock(shortHeader, 0, shortHeader.length);
+        isTrue("short PKCS#1 padding accepted by implicit rejection", Arrays.areEqual(fallback, result));
+
+        eng = new PKCS1Encoding(new RSAEngine(), message.length);
+        eng.init(false, new ParametersWithRandom(privParameters, new SecureRandom()));
+
+        result = eng.processBlock(shortHeader, 0, shortHeader.length);
+        isTrue("short PKCS#1 padding accepted by implicit rejection (random)", !Arrays.areEqual(message, result));
+        isEquals(message.length, result.length);
+
+        eng = new PKCS1Encoding(new RSAEngine());
+        eng.init(false, privParameters);
+        try
+        {
+            eng.processBlock(shortHeader, 0, shortHeader.length);
+            fail("short PKCS#1 padding accepted");
+        }
+        catch (InvalidCipherTextException e)
+        {
+            isTrue("block incorrect".equals(e.getMessage()));
+        }
+
+        // exactly 8 bytes of padding is the minimum and must be accepted
+        message = new byte[blockSize - 10];
+        for (int i = 0; i < message.length; i++)
+        {
+            message[i] = (byte)(i + 3);
+        }
+        byte[] minHeader = rawEncrypt(pubParameters, type2Block(blockSize, 8, message));
+
+        fallback = new byte[message.length];
+        eng = new PKCS1Encoding(new RSAEngine(), fallback);
+        eng.init(false, privParameters);
+
+        result = eng.processBlock(minHeader, 0, minHeader.length);
+        isTrue("minimum PKCS#1 padding rejected by implicit rejection", Arrays.areEqual(message, result));
+
+        eng = new PKCS1Encoding(new RSAEngine());
+        eng.init(false, privParameters);
+
+        result = eng.processBlock(minHeader, 0, minHeader.length);
+        isTrue("minimum PKCS#1 padding rejected", Arrays.areEqual(message, result));
+
+        // wrong block type: must be rejected
+        byte[] block = type2Block(blockSize, 8, message);
+        block[0] = 0x01;
+        byte[] badType = rawEncrypt(pubParameters, block);
+
+        eng = new PKCS1Encoding(new RSAEngine(), fallback);
+        eng.init(false, privParameters);
+
+        result = eng.processBlock(badType, 0, badType.length);
+        isTrue("bad PKCS#1 block type accepted by implicit rejection", Arrays.areEqual(fallback, result));
+
+        // zero byte inside the padding: must be rejected
+        block = type2Block(blockSize, 8, message);
+        block[4] = 0x00;
+        byte[] zeroInPad = rawEncrypt(pubParameters, block);
+
+        eng = new PKCS1Encoding(new RSAEngine(), fallback);
+        eng.init(false, privParameters);
+
+        result = eng.processBlock(zeroInPad, 0, zeroInPad.length);
+        isTrue("zero in PKCS#1 padding accepted by implicit rejection", Arrays.areEqual(fallback, result));
+    }
+
+    /*
+     * CVE-2024-30171 (Marvin attack): decryption of a TLS RSA EncryptedPreMasterSecret must never
+     * reveal (by exception or result) whether the padding or the version was wrong.
+     */
+    private void testTlsRsaKeyExchange(RSAKeyParameters pubParameters, RSAKeyParameters privParameters)
+        throws Exception
+    {
+        SecureRandom random = new SecureRandom();
+        int protocolVersion = 0x0303;
+        int pmsLength = TlsRsaKeyExchange.PRE_MASTER_SECRET_LENGTH;
+        int blockSize = (mod.bitLength() - 1) / 8;
+
+        isEquals(48, pmsLength);
+        isEquals((mod.bitLength() + 7) / 8, TlsRsaKeyExchange.getInputLimit(privParameters));
+
+        byte[] pms = new byte[pmsLength];
+        random.nextBytes(pms);
+        pms[0] = (byte)(protocolVersion >>> 8);
+        pms[1] = (byte)protocolVersion;
+
+        PKCS1Encoding encEng = new PKCS1Encoding(new RSAEngine());
+        encEng.init(true, new ParametersWithRandom(pubParameters, random));
+
+        byte[] encPms = encEng.processBlock(pms, 0, pms.length);
+
+        // a valid EncryptedPreMasterSecret with the expected version is decrypted
+        byte[] result = TlsRsaKeyExchange.decryptPreMasterSecret(encPms, 0, encPms.length, privParameters,
+            protocolVersion, random);
+        isTrue("TLS premaster secret decryption failed", Arrays.areEqual(pms, result));
+
+        RSAKeyParameters noCrtPrivParameters = new RSAKeyParameters(true, mod, privExp);
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(encPms, 0, encPms.length, noCrtPrivParameters,
+            protocolVersion, random);
+        isTrue("TLS premaster secret decryption failed (no CRT)", Arrays.areEqual(pms, result));
+
+        byte[] buf = new byte[encPms.length + 7];
+        System.arraycopy(encPms, 0, buf, 3, encPms.length);
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(buf, 3, encPms.length, privParameters, protocolVersion,
+            random);
+        isTrue("TLS premaster secret decryption failed (offset)", Arrays.areEqual(pms, result));
+
+        // version mismatch: a random premaster secret is returned
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(encPms, 0, encPms.length, privParameters, 0x0302,
+            random);
+        isEquals(pmsLength, result.length);
+        isTrue("TLS premaster secret version mismatch not rejected", !Arrays.areEqual(pms, result));
+
+        // bad padding (block type 1): no exception, a fresh random premaster secret every time
+        byte[] block = new byte[blockSize];
+        block[0] = 0x01;
+        for (int i = 1; i < blockSize - pmsLength - 1; i++)
+        {
+            block[i] = (byte)0xFF;
+        }
+        System.arraycopy(pms, 0, block, blockSize - pmsLength, pmsLength);
+        byte[] badPadding = rawEncrypt(pubParameters, block);
+
+        byte[] result1 = TlsRsaKeyExchange.decryptPreMasterSecret(badPadding, 0, badPadding.length,
+            privParameters, protocolVersion, random);
+        byte[] result2 = TlsRsaKeyExchange.decryptPreMasterSecret(badPadding, 0, badPadding.length,
+            privParameters, protocolVersion, random);
+        isEquals(pmsLength, result1.length);
+        isEquals(pmsLength, result2.length);
+        isTrue("TLS premaster secret bad padding not rejected", !Arrays.areEqual(pms, result1));
+        isTrue("TLS premaster secret bad padding not rejected", !Arrays.areEqual(pms, result2));
+        isTrue("TLS premaster secret fallback not random", !Arrays.areEqual(result1, result2));
+
+        // a hand built valid block is accepted...
+        block = type2Block(blockSize, blockSize - pmsLength - 2, pms);
+        byte[] handBuilt = rawEncrypt(pubParameters, block);
+
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(handBuilt, 0, handBuilt.length, privParameters,
+            protocolVersion, random);
+        isTrue("TLS premaster secret decryption failed (hand built)", Arrays.areEqual(pms, result));
+
+        // ...but not with a zero byte inside the padding
+        block[5] = 0x00;
+        byte[] zeroInPad = rawEncrypt(pubParameters, block);
+
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(zeroInPad, 0, zeroInPad.length, privParameters,
+            protocolVersion, random);
+        isEquals(pmsLength, result.length);
+        isTrue("TLS premaster secret zero in padding not rejected", !Arrays.areEqual(pms, result));
+
+        // wrong plaintext length (47 bytes): rejected
+        byte[] encShort = encEng.processBlock(pms, 0, pmsLength - 1);
+        byte[] shortTail = new byte[pmsLength];
+        System.arraycopy(pms, 0, shortTail, 1, pmsLength - 1);
+
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(encShort, 0, encShort.length, privParameters,
+            protocolVersion, random);
+        isEquals(pmsLength, result.length);
+        isTrue("TLS premaster secret wrong length not rejected", !Arrays.areEqual(shortTail, result));
+        isTrue("TLS premaster secret wrong length not rejected", !Arrays.areEqual(pms, result));
+
+        // input not less than the modulus: no exception, a random premaster secret
+        byte[] tooLarge = BigIntegers.asUnsignedByteArray((mod.bitLength() + 7) / 8, mod);
+        result = TlsRsaKeyExchange.decryptPreMasterSecret(tooLarge, 0, tooLarge.length, privParameters,
+            protocolVersion, random);
+        isEquals(pmsLength, result.length);
+
+        // invalid arguments are rejected up front, independent of any secret
+        checkTlsRsaArgumentError(null, 0, 0, privParameters, protocolVersion);
+        checkTlsRsaArgumentError(encPms, 0, 0, privParameters, protocolVersion);
+        checkTlsRsaArgumentError(new byte[encPms.length + 1], 0, encPms.length + 1, privParameters, protocolVersion);
+        checkTlsRsaArgumentError(encPms, 1, encPms.length, privParameters, protocolVersion);
+        checkTlsRsaArgumentError(encPms, 0, encPms.length, pubParameters, protocolVersion);
+        checkTlsRsaArgumentError(encPms, 0, encPms.length, privParameters, 0x10303);
+    }
+
+    private void checkTlsRsaArgumentError(byte[] in, int inOff, int inLen, RSAKeyParameters key, int protocolVersion)
+    {
+        try
+        {
+            TlsRsaKeyExchange.decryptPreMasterSecret(in, inOff, inLen, key, protocolVersion, new SecureRandom());
+            fail("invalid TLS premaster secret decryption arguments accepted");
+        }
+        catch (IllegalArgumentException e)
+        {
+            // expected
+        }
+    }
+
     private void test_CVE_2017_15361()
     {
         SecureRandom random = new SecureRandom();
@@ -419,6 +672,7 @@ public class RSATest
     }
 
     public void performTest()
+        throws Exception
     {
         RSAKeyParameters pubParameters = new RSAKeyParameters(false, mod, pubExp);
         RSAKeyParameters privParameters = new RSAPrivateCrtKeyParameters(mod, pubExp, privExp, p, q, pExp, qExp, crtCoef);
@@ -696,6 +950,8 @@ public class RSATest
         testMissingDataPKCS1Block(pubParameters, privParameters);
         testTruncatedPKCS1Block(pubParameters, privParameters);
         testWrongPaddingPKCS1Block(pubParameters, privParameters);
+        testPKCS1ImplicitRejection(pubParameters, privParameters);
+        testTlsRsaKeyExchange(pubParameters, privParameters);
         test_CVE_2017_15361();
         testUnsafeModulusAndWrongExp();
 
